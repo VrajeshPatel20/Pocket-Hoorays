@@ -7,7 +7,7 @@ from .model import provider_error
 from .render import execute, probe, font
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 import numpy as np
-import math, wave, subprocess, requests, tempfile
+import math, wave, subprocess, requests, tempfile, unicodedata
 W,H=720,1280
 FPS=24
 SR=44100
@@ -167,24 +167,82 @@ def load_cast():
             cast[c,pose]=im.crop(bounds)
     return cast
 
+# Caption-safe area in the 720x1280 working canvas (scaled to 1080x1920).
+CAPTION_BOUNDS=(60, 1007, W-60, 1180)
+CAPTION_STROKE=2
+MIN_CAPTION_FONT=28
+MAX_CAPTION_FONT=44
+
+
+def graphemeish(text):
+    """Keep combining marks, variation selectors and joined emoji attached."""
+    clusters=[]
+    for ch in text:
+        if clusters and (unicodedata.category(ch).startswith('M') or ch=='\u200d'
+                         or clusters[-1].endswith('\u200d') or '\U0001f3fb'<=ch<='\U0001f3ff'):
+            clusters[-1]+=ch
+        else:
+            clusters.append(ch)
+    return clusters
+
+
+def caption_layout(text,draw):
+    """Fit the entire dialogue using measured bounding boxes, never truncation."""
+    left,top,right,bottom=CAPTION_BOUNDS
+    words=text.split()
+    if not words: raise Veto('Empty dialogue caption.')
+
+    def fits(line,f):
+        x1,_,x2,_=draw.textbbox((W/2,0),line,font=f,anchor='mt',stroke_width=CAPTION_STROKE)
+        return left<=x1 and x2<=right
+
+    def wrap(f,allow_break=False):
+        result=[]; line=''
+        for word in words:
+            if not fits(word,f):
+                if not allow_break: return None
+                # Last-resort line break inside an exceptional unbroken token:
+                # preserve every original character, including punctuation.
+                if line: result.append(line); line=''
+                part=''
+                for cluster in graphemeish(word):
+                    if part and not fits(part+cluster,f):
+                        result.append(part); part=''
+                    if not fits(cluster,f): return None
+                    part+=cluster
+                line=part
+                continue
+            trial=(line+' '+word).strip()
+            if not line or fits(trial,f): line=trial
+            else: result.append(line); line=word
+        if line: result.append(line)
+        return result
+
+    for allow_break in (False,True):
+        for size in range(MAX_CAPTION_FONT,MIN_CAPTION_FONT-1,-1):
+            f=font(size); lines=wrap(f,allow_break=allow_break)
+            if not lines or len(lines)>4: continue
+            step=math.ceil(size*1.18)
+            # Use the true stroked ink bounds, not approximate character counts.
+            layout=[(line,top+i*step+CAPTION_STROKE) for i,line in enumerate(lines)]
+            boxes=[draw.textbbox((W/2,y),line,font=f,anchor='mt',stroke_width=CAPTION_STROKE)
+                   for line,y in layout]
+            if all(left<=x1 and top<=y1 and x2<=right and y2<=bottom for x1,y1,x2,y2 in boxes):
+                if any(a[3]>b[1] for a,b in zip(boxes,boxes[1:])): continue
+                return f,layout
+    raise Veto('Dialogue cannot fit the readable caption area at the minimum font size.')
+
+
 def caption_layer(beat):
     im=Image.new('RGBA',(W,H),(0,0,0,0)); d=ImageDraw.Draw(im)
     for y in range(900,H):
         alpha=int(205*min(1,(y-900)/150))
         d.line((0,y,W,y),fill=(21,25,17,alpha))
     d.text((W/2,167),brand(),font=font(27),fill=(255,246,219,240),stroke_width=2,stroke_fill=(27,22,17,180),anchor='mm')
-    d.text((W/2,996),beat['speaker'].upper(),font=font(23),fill=(255,206,95,255),stroke_width=1,stroke_fill=(40,38,25,235),anchor='mm')
-    f=font(44); lines=[];line=''
-    for word in beat['text'].split():
-        cand=(line+' '+word).strip()
-        if line and d.textlength(cand,font=f)>590: lines.append(line);line=word
-        else: line=cand
-    if line: lines.append(line)
-    if len(lines)>3: raise Veto('Dialogue caption exceeds three lines.')
-    y=1032
-    for l in lines:
-        d.text((W/2,y),l,font=f,fill=(255,251,238,255),stroke_width=2,stroke_fill=(23,29,20,255),anchor='mt')
-        y+=55
+    d.text((W/2,978),beat['speaker'].upper(),font=font(23),fill=(255,206,95,255),stroke_width=1,stroke_fill=(40,38,25,235),anchor='mm')
+    f,layout=caption_layout(beat['text'],d)
+    for line,y in layout:
+        d.text((W/2,y),line,font=f,fill=(255,251,238,255),stroke_width=CAPTION_STROKE,stroke_fill=(23,29,20,255),anchor='mt')
     return im
 
 def character_state(c,beat,t,talking):
@@ -248,10 +306,12 @@ def frame_at(plan,background,cast,captions,t,timings):
 def render_story(plan,out,seed,live=False,model_voice=False):
     out.mkdir(parents=True,exist_ok=True)
     if live and (not model_voice or not is_enabled('VOICE_ENABLED')): raise Veto('Live talking stories require VOICE_ENABLED=true.')
+    # Validate layout/assets before spending any voice provider quota.
+    captions=[caption_layer(b) for b in plan['lines']]
+    cast=load_cast()
     track,times=make_sound(plan,seed,out,model_voice)
     duration=times[-1]['end']
     background=ImageOps.fit(Image.open(ROOT/f'assets/stages/{plan["scene"]}.jpg').convert('RGBA'),(W,H),Image.Resampling.LANCZOS)
-    cast=load_cast(); captions=[caption_layer(b) for b in plan['lines']]
     temporary=out/'story-visual.mp4'
     cmd=['ffmpeg','-v','error','-y','-f','rawvideo','-pix_fmt','rgb24','-s',f'{W}x{H}','-r',str(FPS),'-i','-','-vf','scale=1080:1920:flags=lanczos,fps=30,format=yuv420p','-c:v','libx264','-threads','2','-preset','veryfast','-crf','22','-maxrate','5M','-bufsize','10M','-movflags','+faststart',str(temporary)]
     scores=[]; prev=None
