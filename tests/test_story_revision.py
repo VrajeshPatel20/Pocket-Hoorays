@@ -30,7 +30,7 @@ class RevisionTests(unittest.TestCase):
             path=folder/'reel.mp4';path.write_bytes(b'candidate')
             return path,{'scene_timing':[]}
         render.side_effect=fake_render
-        frames.return_value=[Path('a'),Path('b'),Path('c')]
+        frames.return_value=[Path('a'),Path('b')]
         return build_reviewed_story(self.model,self.slot,self.ledger,{},out,False,self.entry,self.records.append,Mock())
 
     @patch('src.story_pipeline.quality.run_story')
@@ -124,10 +124,9 @@ class RevisionTests(unittest.TestCase):
             with patch('src.story_render.execute',side_effect=fake_extract) as extract:
                 paths=storyboard_frames(Path('fixture.mp4'),Path(d),timings)
                 self.assertEqual(extract.call_count,9)
-                self.assertEqual(len(paths),3)
-                for p in paths:
-                    with Image.open(p) as im:
-                        self.assertEqual(im.size,(1320,814))
+                self.assertEqual(len(paths),2)
+                with Image.open(paths[0]) as im: self.assertEqual(im.size,(1320,814))
+                with Image.open(paths[1]) as im: self.assertEqual(im.size,(882,1467))
 
 
 if __name__=='__main__': unittest.main()

@@ -135,8 +135,20 @@ def quality_agent(model,plan,ledger,technical,upstream,frames):
     if abs(previous-technical['duration'])>.3: raise Veto('Encoded duration differs from dialogue timeline.')
     if technical.get('character_motion_score',0)<0.7: raise Veto('Insufficient character movement.')
     if model.live:
-        if len(frames)!=3: raise Veto('Three scene contact sheets required.')
-        d=model.ask('Independent Quality-Control Reviewer','Evaluate three contact sheets, one per scene. Each sheet contains THREE actual chronological frames from the encoded video, not simultaneous characters or an Instagram composition. Compare panels from left to right to judge changes in body pose and position. Evaluate the dialogue against the exact supplied movement contract; a moment on the ground is not proof that a hop never happened. Critically inspect caption legibility, composition, character consistency, supported action alignment, hook, narrative and positive payoff. Veto repetitive quote content, bland storytelling, obvious errors, or unsafe content. You cannot claim to inspect unsampled frames or hear audio. Return {"decision":"approve or veto","score":integer 0-100,"rationale":"..."}; approve only >=80.',{'story':plan,'technical':technical,'actions':ACTION_CONTRACT,'movement_limits':MOVEMENT_LIMITS},review=True,images=frames)
+        if len(frames)!=2: raise Veto('Full-scene caption board and movement evidence board are required.')
+        # Only send the actions actually used and concise technical metadata.
+        # Each Qwen image costs 2048 input tokens; keep the full prompt small.
+        motion_contract={b['action']:ACTION_CONTRACT[b['action']] for b in plan['lines']}
+        d=model.ask('Independent Quality-Control Reviewer',
+                    'Review two labeled boards of nine encoded video samples (possibly combined into one image). '
+                    'The full-scene board has one entire frame per scene; the movement board has two chronological cropped frames per scene, arranged in rows. '
+                    'Both are review montages, not the actual video layout. Compare the left and right movement panels for real pose or position changes. '
+                    'Assess captions, composition, character consistency, supported actions, story hook and positive payoff. '
+                    'Use the exact action definitions; a grounded moment does not disprove a hop. Veto any important defect, bland or unsafe content. '
+                    'Do not claim to see unsampled frames or hear audio. Return {"decision":"approve or veto","score":integer 0-100,"rationale":"one or two concise sentences"}; approve only >=80.',
+                    {'dialogue':plan['lines'],'scene':plan['scene'],'caption':plan['caption'],
+                     'actions':motion_contract,'duration':round(technical['duration'],2),
+                     'measured_motion':technical['character_motion_score']},review=True,images=frames)
         story_vote(d)
         if type(d.get('score')) is not int or not 80<=d['score']<=100: raise StoryRevision('Story QC score below 80 or invalid: '+str(d.get('rationale',''))[:300])
         return opinion('Quality Control',d['rationale'],score=d['score'],mode='model + deterministic checks')

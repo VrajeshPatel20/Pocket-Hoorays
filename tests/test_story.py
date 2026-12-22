@@ -35,11 +35,11 @@ class StoryTests(unittest.TestCase):
         model = Mock(live=True)
         with self.assertRaises(Veto): quality_agent(model,self.plan,self.ledger,self.tech,[],[])
         model.ask.return_value = {'decision':'approve','score':79,'rationale':'Not enough quality yet.'}
-        with self.assertRaises(Veto): quality_agent(model,self.plan,self.ledger,self.tech,[],[1,2,3])
+        with self.assertRaises(Veto): quality_agent(model,self.plan,self.ledger,self.tech,[],[1,2])
         model.ask.return_value = {'decision':'approve','score':88,'rationale':'Clear narrative and visible action.'}
-        report=quality_agent(model,self.plan,self.ledger,self.tech,[],[1,2,3])
+        report=quality_agent(model,self.plan,self.ledger,self.tech,[],[1,2])
         self.assertEqual(report['score'],88)
-        self.assertEqual(model.ask.call_args.kwargs['images'],[1,2,3])
+        self.assertEqual(model.ask.call_args.kwargs['images'],[1,2])
 
 
 if __name__ == '__main__': unittest.main()

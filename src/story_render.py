@@ -343,22 +343,35 @@ def review_sample_times(timing):
 
 
 def storyboard_frames(video,out,timings):
-    """Three contact sheets (nine encoded stills) within Groq's 3-image limit."""
-    sheets=[]
+    """Nine actual encoded samples, packed into two token-efficient boards."""
     if len(timings)!=3: raise Veto('Three scene timings required.')
     panel_w,panel_h=432,768
-    gutter=6; top=40
+    gutter=6; top=40; ink=(26,28,31)
+    # Board 1: one full frame per scene, for composition and caption review.
+    captions=Image.new('RGB',(3*panel_w+4*gutter,panel_h+top+gutter),ink)
+    caption_draw=ImageDraw.Draw(captions)
+    # Board 2: two close-up panels per scene, for motion evidence (not a
+    # modified video). Crop only the empty top/bottom, not the characters.
+    crop_top,crop_bottom=155,600
+    crop_h=crop_bottom-crop_top; label_h=36
+    motion=Image.new('RGB',(2*panel_w+3*gutter,3*(crop_h+label_h+gutter)+gutter),ink)
+    motion_draw=ImageDraw.Draw(motion)
     for i,scene in enumerate(timings):
-        times=review_sample_times(scene)
-        sheet=Image.new('RGB',(3*panel_w+4*gutter,panel_h+top+gutter),(26,28,31))
-        draw=ImageDraw.Draw(sheet)
-        for j,t in enumerate(times):
+        for j,t in enumerate(review_sample_times(scene)):
             target=out/f'story-qc-{i+1}-{j+1}.jpg'
             execute('ffmpeg','-v','error','-y','-ss',f'{t:.4f}','-i',video,'-frames:v','1','-vf','scale=432:768','-q:v','3',target)
-            with Image.open(target) as img:
-                sheet.paste(img.convert('RGB'),(gutter+j*(panel_w+gutter),top))
-            draw.text((gutter+j*(panel_w+gutter)+8,20),f'Scene {i+1} | {t:.2f}s',anchor='lm',font=font(17),fill=(255,255,255))
-        contact=out/f'story-qc-sheet-{i+1}.jpg'
-        sheet.save(contact,quality=90,optimize=True)
-        sheets.append(contact)
-    return sheets
+            with Image.open(target) as raw:
+                img=raw.convert('RGB')
+                if j==2:
+                    x=gutter+i*(panel_w+gutter)
+                    captions.paste(img,(x,top))
+                    caption_draw.text((x+8,20),f'Scene {i+1} | {t:.2f}s',anchor='lm',font=font(17),fill='white')
+                else:
+                    x=gutter+j*(panel_w+gutter)
+                    y=gutter+i*(crop_h+label_h+gutter)
+                    motion.paste(img.crop((0,crop_top,panel_w,crop_bottom)),(x,y+label_h))
+                    motion_draw.text((x+8,y+label_h/2),f'Scene {i+1} | {t:.2f}s',anchor='lm',font=font(17),fill='white')
+    paths=[out/'story-qc-captions.jpg',out/'story-qc-motion.jpg']
+    captions.save(paths[0],quality=88,optimize=True)
+    motion.save(paths[1],quality=88,optimize=True)
+    return paths
