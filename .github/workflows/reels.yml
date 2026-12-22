@@ -1,0 +1,73 @@
+name: Hourly Reel Studio
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Preview is safe; publish requires global enable and all approvals.'
+        type: choice
+        default: preview
+        options:
+          - preview
+          - verify
+          - publish
+permissions:
+  contents: write
+concurrency:
+  group: instagram-single-account
+  cancel-in-progress: false
+jobs:
+  reel:
+    if: github.event_name == 'workflow_dispatch' || vars.PUBLISH_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install renderer
+        run: |
+          if ! command -v ffmpeg >/dev/null; then sudo apt-get update && sudo apt-get install -y ffmpeg; fi
+          python -m pip install -r requirements.txt
+          git config user.name "reel-studio[bot]"
+          git config user.email "reel-studio[bot]@users.noreply.github.com"
+      - name: Run test gates
+        run: python -m unittest discover -s tests -v
+      - name: Run independent agents
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_USERNAME: ${{ vars.IG_USERNAME }}
+          IG_GRAPH_VERSION: ${{ vars.IG_GRAPH_VERSION || 'v27.0' }}
+          IG_LOGIN_MODE: ${{ vars.IG_LOGIN_MODE || 'unified' }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_AI_TOKEN: ${{ secrets.CF_AI_TOKEN }}
+          FRESH_ART_REQUIRED: ${{ vars.FRESH_ART_REQUIRED || 'false' }}
+          GROQ_VISION_MODEL: ${{ vars.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b' }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GROQ_CREATIVE_MODEL: ${{ vars.GROQ_CREATIVE_MODEL || 'openai/gpt-oss-20b' }}
+          GROQ_REVIEW_MODEL: ${{ vars.GROQ_REVIEW_MODEL || 'openai/gpt-oss-120b' }}
+          PUBLISH_ENABLED: ${{ vars.PUBLISH_ENABLED || 'false' }}
+          BRAND_NAME: ${{ vars.BRAND_NAME || 'Pocket Hoorays' }}
+          VOICE_ENABLED: ${{ vars.VOICE_ENABLED || 'true' }}
+          CONTENT_FORMAT: ${{ vars.CONTENT_FORMAT || 'story' }}
+          MODE: ${{ github.event_name == 'schedule' && 'publish' || inputs.mode || 'preview' }}
+        run: |
+          if [ "$MODE" = "verify" ]; then python -m src.verify; else python -m src.main --mode "$MODE"; fi
+      - name: Save preview and agent reports
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.mode == 'preview'
+        uses: actions/upload-artifact@v4
+        with:
+          name: reel-preview
+          path: |
+            output/**/reel.mp4
+            output/**/review.json
+            output/**/caption.txt
+          retention-days: 1
+          if-no-files-found: warn

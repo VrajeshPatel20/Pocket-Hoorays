@@ -1,0 +1,226 @@
+"""Original, pose-based puppet animation with timed dialogue.
+Runs at standard CPU-only GitHub Actions scale; no metered video API.
+"""
+from .common import *
+from .story import STORY_DURATION, SPEAKERS
+from .render import execute, probe, font
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
+import numpy as np
+import math, wave, subprocess, requests, tempfile
+W,H=720,1280
+FPS=24
+SR=44100
+DUR=STORY_DURATION
+
+def note(m): return 440*2**((m-69)/12)
+def mix_at(a,when,sig,gain=1):
+    i=int(when*SR); n=min(len(sig),len(a)-i)
+    if n>0:a[i:i+n]+=gain*sig[:n]
+
+def sound_music(plan,seed):
+    r=rng(seed+'music')
+    g=np.random.default_rng(int(r.random()*1e9)); a=np.zeros(DUR*SR,dtype=np.float64)
+    bpm={'bright':124,'warm':112,'gentle':104}[plan['mood']]; beat=60/bpm
+    trans=r.choice([0,2,5]); chords=[(60,64,67),(57,60,64),(53,57,60),(55,59,62)]
+    for b in range(int(DUR/beat)+1):
+        t=b*beat; root=chords[(b//4)%4][0]+trans
+        x=np.arange(int(.35*SR))/SR
+        kick=np.sin(2*np.pi*(44*x+2.5*(1-np.exp(-x*75))))*np.exp(-x*16)
+        mix_at(a,t,kick,.20 if b%2==0 else .12)
+        mix_at(a,t,np.sin(2*np.pi*note(root-12)*x)*np.exp(-x*8),.13)
+        for half in (0,.5):
+            h=np.arange(int(.085*SR))/SR
+            noise=np.diff(g.standard_normal(len(h)),prepend=0)
+            mix_at(a,t+beat*half,noise*np.exp(-h*45),.018)
+        if b%2:
+            q=np.arange(int(.16*SR))/SR
+            mix_at(a,t,g.standard_normal(len(q))*np.exp(-q*35),.055)
+        for j,n in enumerate(chords[(b//4)%4]):
+            q=np.arange(int(.30*SR))/SR
+            freq=note(n+12+trans)
+            pluck=(np.sin(2*np.pi*freq*q)+.27*np.sin(2*np.pi*freq*2*q))*np.minimum(1,q*95)*np.exp(-q*11)
+            mix_at(a,t+beat*.5+j*.013,pluck,.055)
+    melody=[72,76,79,76,74,72,71,69,72,74,76,79,77,76,74,72,76,79,81,79]
+    for i,n in enumerate(melody):
+        q=np.arange(int(.40*SR))/SR; f=note(n+trans)
+        sig=(np.sin(2*np.pi*f*q)+.42*np.sin(2*np.pi*f*2.005*q))*np.minimum(1,q*60)*np.exp(-q*8)
+        mix_at(a,i*beat*.5+.12,sig,.072)
+    # Every action gets a synchronized light, original sound accent.
+    for i,beat in enumerate(plan['lines']):
+        t=i*4+2.2
+        if beat['action']=='celebrate':
+            for j,n in enumerate((76,79,84)):
+                q=np.arange(int(.5*SR))/SR
+                mix_at(a,t+j*.09,np.sin(2*np.pi*note(n+trans)*q)*np.exp(-q*5)*np.minimum(1,q*100),.11)
+        elif beat['action'] in ('attempt','bounce','step','surprise'):
+            q=np.arange(int(.24*SR))/SR; f=180+900*q
+            mix_at(a,t,np.sin(2*np.pi*np.cumsum(f)/SR)*np.exp(-q*7),.09)
+    a*=np.minimum(1,np.arange(len(a))/SR/.08)*np.minimum(1,(len(a)-np.arange(len(a)))/SR/.28)
+    return a
+
+def pcm(path):
+    with wave.open(str(path),'rb') as w:
+        if w.getnchannels()!=1 or w.getframerate()!=SR or w.getsampwidth()!=2: raise Veto('Invalid dialogue audio format.')
+        return np.frombuffer(w.readframes(w.getnframes()),dtype='<i2').astype(float)/32768
+
+def voice_line(beat,index,out,model_voice):
+    raw=out/f'line-{index}-raw.wav'; converted=out/f'line-{index}.wav'
+    text=beat['text']; key=os.getenv('GROQ_API_KEY','')
+    if model_voice:
+        if not key: raise Veto('Story requires an authorized Groq voice key.')
+        try:
+            r=requests.post('https://api.groq.com/openai/v1/audio/speech',headers={'Authorization':'Bearer '+key},json={'model':'canopylabs/orpheus-v1-english','voice':'hannah' if beat['speaker']=='berry' else 'troy','input':text,'response_format':'wav'},timeout=45)
+            if not r.ok: raise Veto(f'Voice service unavailable (HTTP {r.status_code}); no silent fallback on live story.')
+            raw.write_bytes(r.content)
+        except requests.RequestException: raise Veto('Voice provider not reachable.') from None
+    else:
+        # Local, explicitly rough guide voice. No automated credential calls.
+        txt=out/f'line-{index}.txt'; txt.write_text(text)
+        execute('ffmpeg','-v','error','-y','-f','lavfi','-i',f'flite=textfile={txt.resolve()}:voice={"slt" if beat["speaker"]=="berry" else "rms"}',raw)
+    execute('ffmpeg','-v','error','-y','-i',raw,'-ar',str(SR),'-ac','1','-c:a','pcm_s16le',converted)
+    s=pcm(converted); dur=len(s)/SR
+    if dur<=0.20: raise Veto('Speech too short.')
+    if dur>3.2:
+        rate=dur/3.15
+        if rate>1.42: raise Veto('Dialogue does not fit the scene.')
+        timed=out/f'line-{index}-timed.wav'
+        execute('ffmpeg','-v','error','-y','-i',converted,'-af',f'atempo={rate:.4f}',timed)
+        s=pcm(timed)
+    if np.max(np.abs(s))<.005: raise Veto('Voice audio is silent.')
+    return s/(max(.03,np.max(np.abs(s))))*.37
+
+def make_sound(plan,seed,out,model_voice):
+    a=sound_music(plan,seed); voice_times=[]
+    for i,line in enumerate(plan['lines']):
+        signal=voice_line(line,i,out,model_voice)
+        start=i*4+.34; idx=int(start*SR); n=min(len(signal),len(a)-idx)
+        a[idx:idx+n]*=.33
+        a[idx:idx+n]+=signal[:n]
+        voice_times.append((start,start+n/SR))
+    a=np.tanh(a*1.35)*.86
+    track=out/'story-mix.wav'
+    with wave.open(str(track),'wb') as w:
+        w.setnchannels(1);w.setsampwidth(2);w.setframerate(SR);w.writeframes((a*32767).astype('<i2').tobytes())
+    return track,voice_times
+
+def load_cast():
+    cast={}
+    for c in SPEAKERS:
+        for pose in ('neutral','talk','worry','happy'):
+            im=Image.open(ROOT/f'assets/sprites/{c}-{pose}.png').convert('RGBA')
+            # Cropping transparent margins is a video-rendering layout operation.
+            bounds=im.getchannel('A').point(lambda a:255 if a>75 else 0).getbbox()
+            if not bounds: raise Veto('Empty character pose.')
+            cast[c,pose]=im.crop(bounds)
+    return cast
+
+def caption_layer(beat):
+    im=Image.new('RGBA',(W,H),(0,0,0,0)); d=ImageDraw.Draw(im)
+    for y in range(900,H):
+        alpha=int(205*min(1,(y-900)/150))
+        d.line((0,y,W,y),fill=(21,25,17,alpha))
+    d.text((W/2,167),brand(),font=font(27),fill=(255,246,219,240),stroke_width=2,stroke_fill=(27,22,17,180),anchor='mm')
+    d.text((W/2,996),beat['speaker'].upper(),font=font(23),fill=(255,206,95,255),stroke_width=1,stroke_fill=(40,38,25,235),anchor='mm')
+    f=font(44); lines=[];line=''
+    for word in beat['text'].split():
+        cand=(line+' '+word).strip()
+        if line and d.textlength(cand,font=f)>590: lines.append(line);line=word
+        else: line=cand
+    if line: lines.append(line)
+    if len(lines)>3: raise Veto('Dialogue caption exceeds three lines.')
+    y=1032
+    for l in lines:
+        d.text((W/2,y),l,font=f,fill=(255,251,238,255),stroke_width=2,stroke_fill=(23,29,20,255),anchor='mt')
+        y+=55
+    return im
+
+def character_state(c,beat,t,talking):
+    speak=c==beat['speaker']; action=beat['action']; phase=2*math.pi*t
+    motion=2*math.sin(phase/2)
+    xoff=0; jump=0; tilt=1.4*math.sin(phase/2)
+    pose='neutral'
+    if speak:
+        # Talking and expression poses change throughout spoken syllables.
+        pose='talk' if talking and int(t*7)%2==0 else 'neutral'
+        if action=='surprise': pose='worry' if not talking or int(t*5)%2 else 'talk';jump=max(0,math.sin(phase))*12
+        elif action in ('attempt','bounce','celebrate'):
+            jump=max(0,math.sin(phase*1.1))* (95 if action=='celebrate' else 54)
+            if not talking and action=='celebrate': pose='happy'
+            tilt=5*math.sin(phase)
+        elif action=='step': xoff=22*math.sin(phase*.5);jump=max(0,math.sin(phase*1.4))*15
+        elif action in ('wave','reassure'): tilt=4*math.sin(phase/2);xoff=13*math.sin(phase/2)
+    else:
+        if action=='surprise': pose='worry' if t>1.7 else 'neutral'
+        if action=='celebrate' and t>1.4: pose='happy';jump=max(0,math.sin(phase+.9))*56
+        if action=='bounce' and t>2.4: pose='happy';jump=max(0,math.sin(phase+.5))*35
+        motion=3*math.sin(phase*.4)
+    return pose,xoff,jump+motion,tilt
+
+def frame_at(plan,background,cast,captions,t,voice_times):
+    i=min(2,int(t/4)); beat=plan['lines'][i]; local=t-i*4
+    canvas=background.copy()
+    # mild shot framing differences via cast size and distance; actual puppet animation is the main motion.
+    for ci,c in enumerate(SPEAKERS):
+        speaking=c==beat['speaker'] and voice_times[i][0]<=t<=voice_times[i][1]
+        pose,dx,jump,tilt=character_state(c,beat,local,speaking)
+        center=199 if c=='berry' else 511
+        height=int((455 if c=='berry' else 420)*(1.01 if c==beat['speaker'] else .96))
+        obj=cast[c,pose]
+        target=(int(obj.width*height/obj.height),height)
+        sprite=obj.resize(target,Image.Resampling.LANCZOS).rotate(tilt,Image.Resampling.BICUBIC,expand=True)
+        baseline=922
+        x=int(center+dx-sprite.width/2);y=int(baseline-jump-sprite.height)
+        shadow=Image.new('RGBA',(W,H),(0,0,0,0)); dr=ImageDraw.Draw(shadow)
+        sw=int(94*max(.6,1-max(0,jump)/200))
+        dr.ellipse((int(center+dx-sw),baseline-17,int(center+dx+sw),baseline+17),fill=(25,33,18,100))
+        canvas.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(13)))
+        canvas.alpha_composite(sprite,(x,y))
+    if beat['action']=='celebrate' and local>1.6:
+        d=ImageDraw.Draw(canvas)
+        for k in range(9):
+            a=local*3+k*2*math.pi/9; rad=115+12*math.sin(local*3+k)
+            x=360+math.cos(a)*rad;y=610+math.sin(a)*rad
+            sz=int(3+3*(.5+.5*math.sin(local*8+k)))
+            d.line((x-sz,y,x+sz,y),fill=(255,233,138,230),width=2)
+            d.line((x,y-sz,x,y+sz),fill=(255,233,138,230),width=2)
+    # measure motion from the art area before applying captions.
+    motion=np.asarray(canvas.crop((40,390,680,945)).resize((120,100)).convert('RGB'),dtype=np.int16)
+    canvas.alpha_composite(captions[i])
+    return canvas.convert('RGB'),motion
+
+def render_story(plan,out,seed,live=False,model_voice=False):
+    out.mkdir(parents=True,exist_ok=True)
+    if live and (not model_voice or not is_enabled('VOICE_ENABLED')): raise Veto('Live talking stories require VOICE_ENABLED=true.')
+    track,times=make_sound(plan,seed,out,model_voice)
+    background=ImageOps.fit(Image.open(ROOT/f'assets/stages/{plan["scene"]}.jpg').convert('RGBA'),(W,H),Image.Resampling.LANCZOS)
+    cast=load_cast(); captions=[caption_layer(b) for b in plan['lines']]
+    temporary=out/'story-visual.mp4'
+    cmd=['ffmpeg','-v','error','-y','-f','rawvideo','-pix_fmt','rgb24','-s',f'{W}x{H}','-r',str(FPS),'-i','-','-vf','scale=1080:1920:flags=lanczos,fps=30,format=yuv420p','-c:v','libx264','-threads','2','-preset','veryfast','-crf','22','-maxrate','5M','-bufsize','10M','-movflags','+faststart',str(temporary)]
+    scores=[]; prev=None
+    with tempfile.TemporaryFile() as errors:
+        proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stderr=errors)
+        try:
+            for n in range(DUR*FPS):
+                frame,metric=frame_at(plan,background,cast,captions,n/FPS,times)
+                proc.stdin.write(frame.tobytes())
+                if n%6==0:
+                    if prev is not None:scores.append(float(np.mean(np.abs(metric-prev))))
+                    prev=metric
+            proc.stdin.close()
+            if proc.wait(timeout=120)!=0: raise Veto('Story video encoding failed.')
+        except (BrokenPipeError,subprocess.TimeoutExpired):
+            proc.kill();proc.wait();raise Veto('Story rendering interrupted.') from None
+        finally:
+            if proc.poll() is None: proc.kill();proc.wait()
+    final=out/'reel.mp4'
+    execute('ffmpeg','-v','error','-y','-i',temporary,'-i',track,'-map','0:v','-map','1:a','-c:v','copy','-af','loudnorm=I=-15:TP=-1.5:LRA=7','-ar','44100','-ac','2','-c:a','aac','-b:a','160k','-t',str(DUR),'-movflags','+faststart',final)
+    technical={**probe(final),'character_motion_score':round(float(np.mean(scores)),2),'voiceover':True,'voice_type':'Groq Orpheus' if model_voice else 'local guide speech'}
+    return final,technical
+
+def storyboard_frames(video,out):
+    frames=[]
+    for i,t in enumerate((1.2,5.2,10.5)):
+        target=out/f'story-qc-{i+1}.jpg'
+        execute('ffmpeg','-v','error','-y','-ss',str(t),'-i',video,'-frames:v','1','-vf','scale=432:768','-q:v','3',target)
+        frames.append(target)
+    return frames
