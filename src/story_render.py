@@ -2,7 +2,7 @@
 Runs at standard CPU-only GitHub Actions scale; no metered video API.
 """
 from .common import *
-from .story import (MIN_SCENE_SECONDS, MAX_SCENE_SECONDS, DIALOGUE_START, DIALOGUE_TAIL, SPEAKERS)
+from .story import (MIN_SCENE_SECONDS, MAX_SCENE_SECONDS, DIALOGUE_START, DIALOGUE_TAIL, SPEAKERS, StoryRevision)
 from .model import provider_error
 from .render import execute, probe, font
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
@@ -89,7 +89,7 @@ def voice_line(beat,index,out,model_voice):
         # a small, pitch-preserving tempo increase for an unusually long line.
         rate=dur/(MAX_VOICE_SECONDS-.12)
         if rate>MAX_SPEEDUP:
-            raise Veto(f'Speech in scene {index+1} is {dur:.2f}s; exceeds safe dialogue timing even after extending the scene.')
+            raise StoryRevision(f'Speech in scene {index+1} is {dur:.2f}s; exceeds safe dialogue timing even after extending the scene.')
         trimmed=out/f'line-{index}-trimmed.wav'
         write_pcm(trimmed,s)
         timed=out/f'line-{index}-timed.wav'
@@ -128,7 +128,7 @@ def scene_timeline(signals):
     for i,signal in enumerate(signals):
         seconds=len(signal)/SR
         if not .20<seconds<=MAX_VOICE_SECONDS:
-            raise Veto(f'Dialogue in scene {i+1} cannot fit safely ({seconds:.2f}s).')
+            raise StoryRevision(f'Dialogue in scene {i+1} cannot fit safely ({seconds:.2f}s).')
         frames=max(MIN_SCENE_SECONDS*FPS,math.ceil((DIALOGUE_START+seconds+DIALOGUE_TAIL)*FPS-1e-9))
         if frames>MAX_SCENE_SECONDS*FPS: raise Veto(f'Scene {i+1} exceeds the duration cap.')
         start=start_frame/FPS
@@ -230,7 +230,7 @@ def caption_layout(text,draw):
             if all(left<=x1 and top<=y1 and x2<=right and y2<=bottom for x1,y1,x2,y2 in boxes):
                 if any(a[3]>b[1] for a,b in zip(boxes,boxes[1:])): continue
                 return f,layout
-    raise Veto('Dialogue cannot fit the readable caption area at the minimum font size.')
+    raise StoryRevision('Dialogue cannot fit the readable caption area at the minimum font size.')
 
 
 def caption_layer(beat):
@@ -335,11 +335,30 @@ def render_story(plan,out,seed,live=False,model_voice=False):
     technical={**probe(final),'character_motion_score':round(float(np.mean(scores)),2),'scene_timing':times,'voiceover':True,'voice_type':'Groq Orpheus' if model_voice else 'local guide speech'}
     return final,technical
 
+def review_sample_times(timing):
+    # Actual encoded frames: initial hop peak, recovery on the ground and
+    # a later reaction or sparkle. All samples stay within the current beat.
+    start=timing['start']; end=timing['end']
+    return (start+.23,start+.73,min(end-.20,max(start+2.23,timing['sample'])))
+
+
 def storyboard_frames(video,out,timings):
-    frames=[]
+    """Three contact sheets (nine encoded stills) within Groq's 3-image limit."""
+    sheets=[]
     if len(timings)!=3: raise Veto('Three scene timings required.')
-    for i,t in enumerate(scene['sample'] for scene in timings):
-        target=out/f'story-qc-{i+1}.jpg'
-        execute('ffmpeg','-v','error','-y','-ss',str(t),'-i',video,'-frames:v','1','-vf','scale=432:768','-q:v','3',target)
-        frames.append(target)
-    return frames
+    panel_w,panel_h=432,768
+    gutter=6; top=40
+    for i,scene in enumerate(timings):
+        times=review_sample_times(scene)
+        sheet=Image.new('RGB',(3*panel_w+4*gutter,panel_h+top+gutter),(26,28,31))
+        draw=ImageDraw.Draw(sheet)
+        for j,t in enumerate(times):
+            target=out/f'story-qc-{i+1}-{j+1}.jpg'
+            execute('ffmpeg','-v','error','-y','-ss',f'{t:.4f}','-i',video,'-frames:v','1','-vf','scale=432:768','-q:v','3',target)
+            with Image.open(target) as img:
+                sheet.paste(img.convert('RGB'),(gutter+j*(panel_w+gutter),top))
+            draw.text((gutter+j*(panel_w+gutter)+8,20),f'Scene {i+1} | {t:.2f}s',anchor='lm',font=font(17),fill=(255,255,255))
+        contact=out/f'story-qc-sheet-{i+1}.jpg'
+        sheet.save(contact,quality=90,optimize=True)
+        sheets.append(contact)
+    return sheets

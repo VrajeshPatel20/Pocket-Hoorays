@@ -3,8 +3,7 @@ from .model import AgentModel
 from .agents import strategist,video,audio,quality,analyst,publisher
 from .render import render,sample_frames
 from .art import make_art
-from .story import entry_data,story_preflight
-from .story_render import render_story,storyboard_frames
+from .story_pipeline import build_reviewed_story
 import argparse, subprocess, sys
 from datetime import timedelta
 
@@ -49,7 +48,8 @@ def run(mode='preview',slot=None,offline=False,ledger_path=None,output_dir=None)
             write_json(out/'review.json',entry)
     def record(report):
         reviews.append(report)
-        print(report['agent']+': '+report['decision']+' | '+report['rationale'])
+        prefix=f"Candidate {report['attempt']} | " if 'attempt' in report else ''
+        print(prefix+report['agent']+': '+report['decision']+' | '+report['rationale'])
     stage='Performance Analyst'
     try:
         ig=publisher.Instagram() if live else None
@@ -60,20 +60,8 @@ def run(mode='preview',slot=None,offline=False,ledger_path=None,output_dir=None)
         if content_format not in ('story','quote'): raise Veto('Invalid content format.')
         if live and content_format!='story': raise Veto('Live account is configured for animated stories only.')
         if content_format=='story':
-            stage='Content Strategist'
-            script,report=strategist.run_story(model,slot,ledger,performance);record(report)
-            stage='AI Video Generator'
-            plan,report=video.run_story(model,script,slot);record(report)
-            stage='Audio & Editing'
-            plan,report=audio.run_story(model,plan,slot);record(report)
-            entry.update(entry_data(plan))
-            entry['art_source']='Original reusable animated puppet cast and stage'
-            stage='Quality Control preflight';story_preflight(plan,ledger)
-            stage='Video rendering'
-            final,tech=render_story(plan,out,slot,live=live,model_voice=model.live)
-            entry['technical']=tech
-            stage='Quality Control'
-            qc=quality.run_story(model,plan,ledger,tech,reviews,storyboard_frames(final,out,tech['scene_timing']));record(qc)
+            stage='Story generation and review'
+            plan,qc,final=build_reviewed_story(model,slot,ledger,performance,out,live,entry,record,checkpoint)
         else:
             stage='Content Strategist'
             script,report=strategist.run(model,slot,ledger,performance);record(report)
