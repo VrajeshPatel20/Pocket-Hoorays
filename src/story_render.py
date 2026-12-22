@@ -2,7 +2,8 @@
 Runs at standard CPU-only GitHub Actions scale; no metered video API.
 """
 from .common import *
-from .story import STORY_DURATION, SPEAKERS
+from .story import (MIN_SCENE_SECONDS, MAX_SCENE_SECONDS, DIALOGUE_START, DIALOGUE_TAIL, SPEAKERS)
+from .model import provider_error
 from .render import execute, probe, font
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 import numpy as np
@@ -10,19 +11,21 @@ import math, wave, subprocess, requests, tempfile
 W,H=720,1280
 FPS=24
 SR=44100
-DUR=STORY_DURATION
+MAX_VOICE_SECONDS=MAX_SCENE_SECONDS-DIALOGUE_START-DIALOGUE_TAIL
+MAX_SPEEDUP=1.20
 
 def note(m): return 440*2**((m-69)/12)
 def mix_at(a,when,sig,gain=1):
     i=int(when*SR); n=min(len(sig),len(a)-i)
     if n>0:a[i:i+n]+=gain*sig[:n]
 
-def sound_music(plan,seed):
+def sound_music(plan,seed,timings):
+    duration=timings[-1]['end']
     r=rng(seed+'music')
-    g=np.random.default_rng(int(r.random()*1e9)); a=np.zeros(DUR*SR,dtype=np.float64)
+    g=np.random.default_rng(int(r.random()*1e9)); a=np.zeros(round(duration*SR),dtype=np.float64)
     bpm={'bright':124,'warm':112,'gentle':104}[plan['mood']]; beat=60/bpm
     trans=r.choice([0,2,5]); chords=[(60,64,67),(57,60,64),(53,57,60),(55,59,62)]
-    for b in range(int(DUR/beat)+1):
+    for b in range(int(duration/beat)+1):
         t=b*beat; root=chords[(b//4)%4][0]+trans
         x=np.arange(int(.35*SR))/SR
         kick=np.sin(2*np.pi*(44*x+2.5*(1-np.exp(-x*75))))*np.exp(-x*16)
@@ -41,13 +44,14 @@ def sound_music(plan,seed):
             pluck=(np.sin(2*np.pi*freq*q)+.27*np.sin(2*np.pi*freq*2*q))*np.minimum(1,q*95)*np.exp(-q*11)
             mix_at(a,t+beat*.5+j*.013,pluck,.055)
     melody=[72,76,79,76,74,72,71,69,72,74,76,79,77,76,74,72,76,79,81,79]
-    for i,n in enumerate(melody):
+    for i in range(int(duration/(beat*.5))+1):
+        n=melody[i%len(melody)]
         q=np.arange(int(.40*SR))/SR; f=note(n+trans)
         sig=(np.sin(2*np.pi*f*q)+.42*np.sin(2*np.pi*f*2.005*q))*np.minimum(1,q*60)*np.exp(-q*8)
         mix_at(a,i*beat*.5+.12,sig,.072)
     # Every action gets a synchronized light, original sound accent.
     for i,beat in enumerate(plan['lines']):
-        t=i*4+2.2
+        t=timings[i]['start']+2.2
         if beat['action']=='celebrate':
             for j,n in enumerate((76,79,84)):
                 q=np.arange(int(.5*SR))/SR
@@ -70,7 +74,7 @@ def voice_line(beat,index,out,model_voice):
         if not key: raise Veto('Story requires an authorized Groq voice key.')
         try:
             r=requests.post('https://api.groq.com/openai/v1/audio/speech',headers={'Authorization':'Bearer '+key},json={'model':'canopylabs/orpheus-v1-english','voice':'hannah' if beat['speaker']=='berry' else 'troy','input':text,'response_format':'wav'},timeout=45)
-            if not r.ok: raise Veto(f'Voice service unavailable (HTTP {r.status_code}); no silent fallback on live story.')
+            if not r.ok: raise Veto(f'Voice service unavailable ({provider_error(r)}); no silent fallback on live story.')
             raw.write_bytes(r.content)
         except requests.RequestException: raise Veto('Voice provider not reachable.') from None
     else:
@@ -78,30 +82,79 @@ def voice_line(beat,index,out,model_voice):
         txt=out/f'line-{index}.txt'; txt.write_text(text)
         execute('ffmpeg','-v','error','-y','-f','lavfi','-i',f'flite=textfile={txt.resolve()}:voice={"slt" if beat["speaker"]=="berry" else "rms"}',raw)
     execute('ffmpeg','-v','error','-y','-i',raw,'-ar',str(SR),'-ac','1','-c:a','pcm_s16le',converted)
-    s=pcm(converted); dur=len(s)/SR
-    if dur<=0.20: raise Veto('Speech too short.')
-    if dur>3.2:
-        rate=dur/3.15
-        if rate>1.42: raise Veto('Dialogue does not fit the scene.')
+    s=trim_edge_silence(pcm(converted)); dur=len(s)/SR
+    if dur<=0.20: raise Veto(f'Speech too short in scene {index+1}.')
+    if dur>MAX_VOICE_SECONDS:
+        # Preserve a natural delivery. Stretch the scene first; only then allow
+        # a small, pitch-preserving tempo increase for an unusually long line.
+        rate=dur/(MAX_VOICE_SECONDS-.12)
+        if rate>MAX_SPEEDUP:
+            raise Veto(f'Speech in scene {index+1} is {dur:.2f}s; exceeds safe dialogue timing even after extending the scene.')
+        trimmed=out/f'line-{index}-trimmed.wav'
+        write_pcm(trimmed,s)
         timed=out/f'line-{index}-timed.wav'
-        execute('ffmpeg','-v','error','-y','-i',converted,'-af',f'atempo={rate:.4f}',timed)
-        s=pcm(timed)
-    if np.max(np.abs(s))<.005: raise Veto('Voice audio is silent.')
-    return s/(max(.03,np.max(np.abs(s))))*.37
+        execute('ffmpeg','-v','error','-y','-i',trimmed,'-af',f'atempo={rate:.4f}',timed)
+        s=trim_edge_silence(pcm(timed))
+    peak=float(np.max(np.abs(s))) if len(s) else 0
+    if peak<.005: raise Veto(f'Voice audio is silent in scene {index+1}.')
+    return s/max(.03,peak)*.37
+
+
+def trim_edge_silence(s):
+    # Only trim quiet leading/trailing edges, never pauses inside a sentence.
+    # Keep 160/200 ms padding around coarse 20 ms voiced blocks.
+    if not len(s): return s
+    block=round(.02*SR)
+    padded=np.pad(s,(0,(-len(s))%block))
+    levels=np.max(np.abs(padded.reshape(-1,block)),axis=1)
+    threshold=max(.0008,min(.004,float(np.max(levels))*.01))
+    active=np.flatnonzero(levels>threshold)
+    if not len(active): return s
+    first=max(0,int(active[0])*block-round(.16*SR))
+    last=min(len(s),(int(active[-1])+1)*block+round(.20*SR))
+    return s[first:last]
+
+
+def write_pcm(path,s):
+    with wave.open(str(path),'wb') as w:
+        w.setnchannels(1);w.setsampwidth(2);w.setframerate(SR)
+        w.writeframes((np.clip(s,-1,1)*32767).astype('<i2').tobytes())
+
+
+def scene_timeline(signals):
+    """Frame-aligned scene boundaries from measured, untruncated dialogue."""
+    if len(signals)!=3: raise Veto('Expected exactly three voice lines.')
+    timings=[]; start_frame=0
+    for i,signal in enumerate(signals):
+        seconds=len(signal)/SR
+        if not .20<seconds<=MAX_VOICE_SECONDS:
+            raise Veto(f'Dialogue in scene {i+1} cannot fit safely ({seconds:.2f}s).')
+        frames=max(MIN_SCENE_SECONDS*FPS,math.ceil((DIALOGUE_START+seconds+DIALOGUE_TAIL)*FPS-1e-9))
+        if frames>MAX_SCENE_SECONDS*FPS: raise Veto(f'Scene {i+1} exceeds the duration cap.')
+        start=start_frame/FPS
+        end=(start_frame+frames)/FPS
+        voice_start=round((start+DIALOGUE_START)*SR)/SR
+        voice_end=voice_start+seconds
+        timings.append({'start':start,'end':end,'voice_start':voice_start,
+                        'voice_end':voice_end,'sample':voice_start+seconds*.6})
+        start_frame+=frames
+    return timings
+
 
 def make_sound(plan,seed,out,model_voice):
-    a=sound_music(plan,seed); voice_times=[]
-    for i,line in enumerate(plan['lines']):
-        signal=voice_line(line,i,out,model_voice)
-        start=i*4+.34; idx=int(start*SR); n=min(len(signal),len(a)-idx)
+    # Generate all three lines first; actual durations drive the whole timeline.
+    signals=[voice_line(line,i,out,model_voice) for i,line in enumerate(plan['lines'])]
+    timings=scene_timeline(signals)
+    a=sound_music(plan,seed,timings)
+    for signal,timing in zip(signals,timings):
+        idx=round(timing['voice_start']*SR); n=len(signal)
+        if idx+n>len(a): raise Veto('Dialogue would be clipped by the audio mix.')
         a[idx:idx+n]*=.33
-        a[idx:idx+n]+=signal[:n]
-        voice_times.append((start,start+n/SR))
+        a[idx:idx+n]+=signal
     a=np.tanh(a*1.35)*.86
     track=out/'story-mix.wav'
-    with wave.open(str(track),'wb') as w:
-        w.setnchannels(1);w.setsampwidth(2);w.setframerate(SR);w.writeframes((a*32767).astype('<i2').tobytes())
-    return track,voice_times
+    write_pcm(track,a)
+    return track,timings
 
 def load_cast():
     cast={}
@@ -156,12 +209,16 @@ def character_state(c,beat,t,talking):
         motion=3*math.sin(phase*.4)
     return pose,xoff,jump+motion,tilt
 
-def frame_at(plan,background,cast,captions,t,voice_times):
-    i=min(2,int(t/4)); beat=plan['lines'][i]; local=t-i*4
+def scene_at(t,timings):
+    return next((i for i,scene in enumerate(timings) if t<scene['end']),len(timings)-1)
+
+
+def frame_at(plan,background,cast,captions,t,timings):
+    i=scene_at(t,timings); beat=plan['lines'][i]; local=t-timings[i]['start']
     canvas=background.copy()
     # mild shot framing differences via cast size and distance; actual puppet animation is the main motion.
     for ci,c in enumerate(SPEAKERS):
-        speaking=c==beat['speaker'] and voice_times[i][0]<=t<=voice_times[i][1]
+        speaking=c==beat['speaker'] and timings[i]['voice_start']<=t<=timings[i]['voice_end']
         pose,dx,jump,tilt=character_state(c,beat,local,speaking)
         center=199 if c=='berry' else 511
         height=int((455 if c=='berry' else 420)*(1.01 if c==beat['speaker'] else .96))
@@ -192,6 +249,7 @@ def render_story(plan,out,seed,live=False,model_voice=False):
     out.mkdir(parents=True,exist_ok=True)
     if live and (not model_voice or not is_enabled('VOICE_ENABLED')): raise Veto('Live talking stories require VOICE_ENABLED=true.')
     track,times=make_sound(plan,seed,out,model_voice)
+    duration=times[-1]['end']
     background=ImageOps.fit(Image.open(ROOT/f'assets/stages/{plan["scene"]}.jpg').convert('RGBA'),(W,H),Image.Resampling.LANCZOS)
     cast=load_cast(); captions=[caption_layer(b) for b in plan['lines']]
     temporary=out/'story-visual.mp4'
@@ -200,7 +258,7 @@ def render_story(plan,out,seed,live=False,model_voice=False):
     with tempfile.TemporaryFile() as errors:
         proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stderr=errors)
         try:
-            for n in range(DUR*FPS):
+            for n in range(round(duration*FPS)):
                 frame,metric=frame_at(plan,background,cast,captions,n/FPS,times)
                 proc.stdin.write(frame.tobytes())
                 if n%6==0:
@@ -213,13 +271,14 @@ def render_story(plan,out,seed,live=False,model_voice=False):
         finally:
             if proc.poll() is None: proc.kill();proc.wait()
     final=out/'reel.mp4'
-    execute('ffmpeg','-v','error','-y','-i',temporary,'-i',track,'-map','0:v','-map','1:a','-c:v','copy','-af','loudnorm=I=-15:TP=-1.5:LRA=7','-ar','44100','-ac','2','-c:a','aac','-b:a','160k','-t',str(DUR),'-movflags','+faststart',final)
-    technical={**probe(final),'character_motion_score':round(float(np.mean(scores)),2),'voiceover':True,'voice_type':'Groq Orpheus' if model_voice else 'local guide speech'}
+    execute('ffmpeg','-v','error','-y','-i',temporary,'-i',track,'-map','0:v','-map','1:a','-c:v','copy','-af','loudnorm=I=-15:TP=-1.5:LRA=7','-ar','44100','-ac','2','-c:a','aac','-b:a','160k','-t',f'{duration:.6f}','-movflags','+faststart',final)
+    technical={**probe(final),'character_motion_score':round(float(np.mean(scores)),2),'scene_timing':times,'voiceover':True,'voice_type':'Groq Orpheus' if model_voice else 'local guide speech'}
     return final,technical
 
-def storyboard_frames(video,out):
+def storyboard_frames(video,out,timings):
     frames=[]
-    for i,t in enumerate((1.2,5.2,10.5)):
+    if len(timings)!=3: raise Veto('Three scene timings required.')
+    for i,t in enumerate(scene['sample'] for scene in timings):
         target=out/f'story-qc-{i+1}.jpg'
         execute('ffmpeg','-v','error','-y','-ss',str(t),'-i',video,'-frames:v','1','-vf','scale=432:768','-q:v','3',target)
         frames.append(target)

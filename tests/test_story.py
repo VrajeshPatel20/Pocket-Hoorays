@@ -10,7 +10,9 @@ class StoryTests(unittest.TestCase):
         self.plan = {**normalize_story(read_json(ROOT / 'content/story_bank.json')[2]), 'mood': 'bright'}
         self.ledger = {'entries': {}}
         self.tech = {'width':1080, 'height':1920, 'video_codec':'h264', 'audio_codec':'aac',
-                     'fps':'30/1', 'duration':12., 'size_bytes':2_000_000, 'character_motion_score':4.0}
+                     'fps':'30/1', 'duration':12., 'size_bytes':2_000_000, 'character_motion_score':4.0,
+                     'scene_timing':[{'start':i*4,'end':(i+1)*4,'voice_start':i*4+.35,
+                                      'voice_end':i*4+3.1,'sample':i*4+1.8} for i in range(3)]}
     def test_authored_bank(self):
         for candidate in read_json(ROOT / 'content/story_bank.json'):
             story_preflight({**normalize_story(candidate), 'mood':'bright'}, self.ledger)

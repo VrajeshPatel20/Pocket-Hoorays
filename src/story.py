@@ -1,11 +1,16 @@
 """Structured storyboard contract for the six-agent animated show."""
 from .common import *
 from difflib import SequenceMatcher
+import math
 SPEAKERS=('berry','pea')
 ACTIONS=('attempt','step','surprise','reassure','celebrate','pause','wave','bounce')
 SCENES=('garden','kitchen','woodland','balcony')
-STORY_DURATION=12
+MIN_SCENE_SECONDS=4
+MAX_SCENE_SECONDS=8
+STORY_DURATION=3*MIN_SCENE_SECONDS
+MAX_STORY_DURATION=3*MAX_SCENE_SECONDS
 DIALOGUE_START=.35
+DIALOGUE_TAIL=.45
 
 def validate_lines(lines):
     if not isinstance(lines,list) or len(lines)!=3: raise Veto('Exactly three dialogue beats required.')
@@ -61,7 +66,7 @@ def visual_agent(model,story,slot):
 
 def editing_agent(model,story,slot):
     if model.live:
-        d=model.ask('Audio and Editing Director','Independently judge the story: funny or emotionally engaging hook, natural dialogue, two distinct characters, clear timing in 4 seconds per beat, and warm or amusing payoff. Make the line punchier if necessary (max 11 words, 75 characters); preserve original speakers and actions; choose music bright, warm, or gentle. Reject a static quote or dull script. Return {"decision":"approve or veto","dialogue":["line1","line2","line3"],"mood":"bright, warm or gentle","rationale":"..."}',{'story':story},review=True)
+        d=model.ask('Audio and Editing Director','Independently judge the story: funny or emotionally engaging hook, natural dialogue, two distinct characters, punchy dialogue designed for a 4-second beat with adaptive room for longer natural delivery, and warm or amusing payoff. Make the line punchier if necessary (max 11 words, 75 characters); preserve original speakers and actions; choose music bright, warm, or gentle. Reject a static quote or dull script. Return {"decision":"approve or veto","dialogue":["line1","line2","line3"],"mood":"bright, warm or gentle","rationale":"..."}',{'story':story},review=True)
         check_vote(d); lines=d.get('dialogue')
         if not isinstance(lines,list) or len(lines)!=3 or d.get('mood') not in MOODS: raise Veto('Editing decision failed schema.')
         result={**story,'mood':d['mood'],'lines':validate_lines([{**b,'text':t} for b,t in zip(story['lines'],lines)])}
@@ -70,8 +75,22 @@ def editing_agent(model,story,slot):
 
 def quality_agent(model,plan,ledger,technical,upstream,frames):
     story_preflight(plan,ledger)
-    if technical['width']!=1080 or technical['height']!=1920 or technical['video_codec']!='h264' or technical['audio_codec']!='aac' or technical['fps']!='30/1' or not 11.7<=technical['duration']<=12.3 or not 0<technical['size_bytes']<20_000_000:
+    if technical['width']!=1080 or technical['height']!=1920 or technical['video_codec']!='h264' or technical['audio_codec']!='aac' or technical['fps']!='30/1' or not STORY_DURATION-.3<=technical['duration']<=MAX_STORY_DURATION+.3 or not 0<technical['size_bytes']<20_000_000:
         raise Veto('Story failed technical video checks.')
+    timings=technical.get('scene_timing')
+    if not isinstance(timings,list) or len(timings)!=3: raise Veto('Missing measured scene timing.')
+    previous=0.0
+    for beat in timings:
+        if not isinstance(beat,dict): raise Veto('Invalid measured scene timing.')
+        values=[beat.get(k) for k in ('start','end','voice_start','voice_end','sample')]
+        if any(type(v) not in (float,int) or not math.isfinite(v) for v in values):
+            raise Veto('Invalid measured scene timing.')
+        start,end,voice_start,voice_end,sample=values
+        if (abs(start-previous)>.02 or not MIN_SCENE_SECONDS-.02<=end-start<=MAX_SCENE_SECONDS+.02
+            or not start<=voice_start<voice_end<=end-.35 or not voice_start<=sample<=voice_end):
+            raise Veto('Scene timing or spoken dialogue falls outside its scene.')
+        previous=end
+    if abs(previous-technical['duration'])>.3: raise Veto('Encoded duration differs from dialogue timeline.')
     if technical.get('character_motion_score',0)<0.7: raise Veto('Insufficient character movement.')
     if model.live:
         if len(frames)!=3: raise Veto('Three scene samples required.')

@@ -73,7 +73,7 @@ def run(mode='preview',slot=None,offline=False,ledger_path=None,output_dir=None)
             final,tech=render_story(plan,out,slot,live=live,model_voice=model.live)
             entry['technical']=tech
             stage='Quality Control'
-            qc=quality.run_story(model,plan,ledger,tech,reviews,storyboard_frames(final,out));record(qc)
+            qc=quality.run_story(model,plan,ledger,tech,reviews,storyboard_frames(final,out,tech['scene_timing']));record(qc)
         else:
             stage='Content Strategist'
             script,report=strategist.run(model,slot,ledger,performance);record(report)
