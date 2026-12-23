@@ -229,6 +229,13 @@ class State:
         if self.data['sha256'] != digest:
             raise Veto('Unexpected receipt checksum.')
         self.push = push
+        # Manually published on @PocketHooray. Both edits belong to this story.
+        if digest in {
+            '552177cde89e74e71127e63c895cf6d14eb0f652e0e8fd7294651daec7e70059',
+            '00235dfb5bece8dc83d5a9f061b4f920571d00dacc28da15c5c206cc22187c95',
+        } and not self.data['youtube']:
+            self.data['youtube'] = {'status': 'published', 'video_id': 'SwYQtA6_VeA',
+                                    'source': 'manual', 'comment_status': 'manual'}
         # Migration: the original career Reel is already live; never upload it again.
         old = Path('state/approved-career-reel.json')
         if old.exists():
@@ -316,7 +323,7 @@ def youtube_publish(client, video, m, state, public=False):
         cs = state.data['youtube'].get('comment_status')
         if cs == 'pending':
             print('Comment write pending; reconcile manually. No duplicate comment.', flush=True)
-        elif cs != 'posted':
+        elif cs not in ('posted', 'manual'):
             state.checkpoint('youtube', comment_status='pending')
             try:
                 cid = client.comment(video_id, m['youtube_comment'])
