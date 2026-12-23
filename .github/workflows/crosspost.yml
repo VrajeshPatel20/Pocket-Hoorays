@@ -1,0 +1,67 @@
+name: Pocket Hoorays Cross-Platform Studio
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Preview metadata, verify both accounts, private YouTube test, or gated publication'
+        type: choice
+        default: preview
+        options: [preview, verify, youtube-private, instagram, both]
+      manifest:
+        description: 'Approved manifest filename in content/crosspost (without .json)'
+        default: career-pilot
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      mode:
+        required: true
+        type: string
+      manifest:
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: instagram-single-account
+  cancel-in-progress: false
+jobs:
+  crosspost:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install publishing dependency
+        timeout-minutes: 5
+        run: python -m pip install --only-binary=:all: --retries 2 --timeout 20 'requests>=2.32,<3'
+      - name: Test cross-publishing safeguards
+        run: python -m unittest discover -s tests -p test_crosspost.py -v
+      - name: Publish only verified approved video
+        env:
+          MODE: ${{ inputs.mode }}
+          MANIFEST: ${{ inputs.manifest }}
+          CROSSPOST_ENABLED: ${{ vars.CROSSPOST_ENABLED || 'false' }}
+          YOUTUBE_UPLOAD_ENABLED: ${{ vars.YOUTUBE_UPLOAD_ENABLED || 'false' }}
+          YOUTUBE_PUBLIC_APPROVED: ${{ vars.YOUTUBE_PUBLIC_APPROVED || 'false' }}
+          YOUTUBE_COMMENTS_ENABLED: ${{ vars.YOUTUBE_COMMENTS_ENABLED || 'false' }}
+          YOUTUBE_HANDLE: '@PocketHooray'
+          YOUTUBE_CHANNEL_ID: ${{ vars.YOUTUBE_CHANNEL_ID }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_USERNAME: ${{ vars.IG_USERNAME }}
+          IG_GRAPH_VERSION: ${{ vars.IG_GRAPH_VERSION || 'v27.0' }}
+          IG_LOGIN_MODE: ${{ vars.IG_LOGIN_MODE || 'unified' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CROSSPOST_VIDEO_URL: ${{ secrets.CROSSPOST_VIDEO_URL }}
+          APPROVED_REEL_URL: ${{ secrets.APPROVED_REEL_URL }}
+        run: python -m src.crosspost --mode "$MODE" --manifest "$MANIFEST"
