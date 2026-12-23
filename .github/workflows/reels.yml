@@ -1,17 +1,15 @@
-name: Hourly Reel Studio
+name: Pocket Hoorays Reel Studio
 on:
-  schedule:
-    - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Preview is safe; publish requires global enable and all approvals.'
+        description: 'Preview, verify, or publish the single approved educational trial.'
         type: choice
         default: preview
         options:
           - preview
           - verify
-          - publish
+          - publish-education
       concept:
         description: 'Optional visual setup for a manual preview'
         type: choice
@@ -31,7 +29,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   reel:
-    if: github.event_name == 'workflow_dispatch' || (vars.PUBLISH_ENABLED == 'true' && vars.CREATIVE_APPROVED == 'true')
+    if: github.event_name == 'workflow_dispatch' && (inputs.mode == 'preview' || inputs.mode == 'verify')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -73,17 +71,17 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GROQ_CREATIVE_MODEL: ${{ vars.GROQ_CREATIVE_MODEL || 'openai/gpt-oss-20b' }}
           GROQ_REVIEW_MODEL: ${{ vars.GROQ_REVIEW_MODEL || 'openai/gpt-oss-120b' }}
-          PUBLISH_ENABLED: ${{ vars.PUBLISH_ENABLED || 'false' }}
-          CREATIVE_APPROVED: ${{ vars.CREATIVE_APPROVED || 'false' }}
-          PREVIEW_CONCEPT: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'preview' && inputs.concept || 'auto' }}
+          PUBLISH_ENABLED: 'false'
+          CREATIVE_APPROVED: 'false'
+          PREVIEW_CONCEPT: ${{ inputs.concept || 'auto' }}
           BRAND_NAME: ${{ vars.BRAND_NAME || 'Pocket Hoorays' }}
           VOICE_ENABLED: ${{ vars.VOICE_ENABLED || 'true' }}
           CONTENT_FORMAT: ${{ vars.CONTENT_FORMAT || 'story' }}
-          MODE: ${{ github.event_name == 'schedule' && 'publish' || inputs.mode || 'preview' }}
+          MODE: ${{ inputs.mode }}
         run: |
           if [ "$MODE" = "verify" ]; then python -m src.verify; else python -m src.main --mode "$MODE"; fi
       - name: Save preview and agent reports
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.mode == 'preview'
+        if: always() && inputs.mode == 'preview'
         uses: actions/upload-artifact@v4
         with:
           name: reel-preview
@@ -92,7 +90,112 @@ jobs:
             output/*/attempt-*/reel.mp4
             output/*/attempt-*/rejected-preview.mp4
             output/**/story-qc-*.jpg
+            output/**/playback.json
             output/**/review.json
             output/**/caption.txt
           retention-days: 1
           if-no-files-found: warn
+  approved_reel:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'publish-education'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install publishing dependency
+        run: |
+          python -m pip install --only-binary=:all: --retries 2 --timeout 20 'requests>=2.32,<3'
+      - name: Publish the exact approved career Reel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_USERNAME: ${{ vars.IG_USERNAME }}
+          IG_GRAPH_VERSION: ${{ vars.IG_GRAPH_VERSION || 'v27.0' }}
+          IG_LOGIN_MODE: ${{ vars.IG_LOGIN_MODE || 'unified' }}
+          APPROVED_REEL_URL: ${{ secrets.APPROVED_REEL_URL }}
+        run: |
+          python - <<'PY'
+          import hashlib, os, pathlib, subprocess, sys
+          import requests
+          from src.agents.publisher import Instagram, GitHubTransport
+          from src.common import Veto, write_json, utcnow
+
+          receipt = pathlib.Path('state/approved-career-reel.json')
+          expected_sha = '2a6330429f10d151a09603f4140ceb10d9c06fb62ef33532630e279803e17a40'
+          if receipt.exists():
+              sys.exit('This approved Reel already has a receipt. Inspect it; do not retry automatically.')
+          caption = """Before buying another course, do a little career research first. 🎯
+
+          Here is the exact prompt to try:
+
+          "Compare these 10 job descriptions for my target role. Rank the skills by how many postings mention them. Separate required from preferred skills, show the counts, and suggest a learning order based on my current skills: [your skills]."
+
+          Your next steps:
+          1. Choose one role and location.
+          2. Collect 10 recent job postings.
+          3. Paste the requirements into ChatGPT.
+          4. Check the counts against the original ads.
+          5. Pick one missing skill and build a small project.
+
+          Three analytics job listings from Torys, Scotiabank and BIS Safety Software mentioned Power BI. That's a small example, not a market-wide ranking.
+
+          What role are you targeting in 2027? Save this prompt for your next career planning session.
+
+          AI-generated presenter | Pocket Hoorays
+          #CareerGrowth #JobSearch #Upskilling #PowerBI #PocketHoorays"""
+          caption = '\n'.join(line.strip() for line in caption.splitlines()).strip()
+          url = os.environ.get('APPROVED_REEL_URL','')
+          if not url.startswith('https://heygen-product.s3.amazonaws.com/'):
+              sys.exit('Approved media URL is missing or invalid.')
+          path = pathlib.Path('approved-reel.mp4')
+          try:
+              with requests.get(url, stream=True, timeout=(15, 60), allow_redirects=False) as r:
+                  if r.status_code != 200: sys.exit('Approved media could not be downloaded; refresh the secret.')
+                  with path.open('wb') as f:
+                      size = 0
+                      for chunk in r.iter_content(65536):
+                          size += len(chunk)
+                          if size > 20_000_000: sys.exit('Approved media exceeds size limit.')
+                          f.write(chunk)
+          except requests.RequestException:
+              sys.exit('Media download failed; no Instagram action taken.')
+          if hashlib.sha256(path.read_bytes()).hexdigest() != expected_sha:
+              sys.exit('Video identity check failed; no publishing.')
+          client = Instagram()
+          client.check()
+          print('Verified configured Instagram account @' + client.username)
+          transport = GitHubTransport()
+          asset = None
+          def checkpoint(data):
+              write_json(receipt, data)
+              subprocess.run(['git','config','user.name','reel-studio[bot]'],check=True)
+              subprocess.run(['git','config','user.email','reel-studio[bot]@users.noreply.github.com'],check=True)
+              subprocess.run(['git','add',str(receipt)],check=True)
+              subprocess.run(['git','commit','-m','Record approved education Reel receipt'],check=True)
+              subprocess.run(['git','push','origin','HEAD'],check=True,timeout=60)
+          try:
+              asset, public_url = transport.upload(path, 'career-trial-2027')
+              container = client.create(public_url, caption)
+              client.wait(container)
+          except Veto:
+              if asset is not None: transport.delete(asset)
+              raise
+          data = {'status':'publish_pending','sha256':expected_sha,'container_id':container,'transfer_asset_id':asset,'caption':caption}
+          checkpoint(data)
+          media_id = client.publish(container)
+          data.update(status='published',media_id=media_id,published_at=utcnow().isoformat())
+          checkpoint(data)
+          print('Instagram publish receipt: ' + media_id)
+          try:
+              result=client.req('GET',media_id,{'fields':'permalink'})
+              if result.get('permalink'): print('Live Reel: '+result['permalink'])
+          except Veto: print('Media ID confirmed; could not fetch permalink.')
+          try: transport.delete(asset)
+          except Veto: print('Media published; temporary asset cleanup requires attention.')
+          PY
