@@ -18,10 +18,12 @@ class StoryTimingTests(unittest.TestCase):
     def setUp(self):
         self.plan={**normalize_story(read_json(ROOT/'content/story_bank.json')[2]),'mood':'bright'}
 
-    def test_short_lines_preserve_twelve_second_reel(self):
+    def test_short_lines_tighten_reel_without_clipping(self):
         timeline=scene_timeline([signal(2.5),signal(3),signal(1.5)])
-        self.assertEqual(timeline[-1]['end'],12)
-        self.assertEqual([t['start'] for t in timeline],[0,4,8])
+        self.assertLess(timeline[-1]['end'],12)
+        self.assertGreaterEqual(timeline[-1]['end'],9)
+        self.assertEqual(timeline[0]['start'],0)
+        self.assertTrue(all(t['voice_end']<=t['end']-.44 for t in timeline))
 
     def test_longer_speech_extends_beat_without_clipping(self):
         sounds=[signal(5.6),signal(2.2),signal(6.4)]

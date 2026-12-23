@@ -26,4 +26,4 @@ def run(model,plan,ledger,technical,upstream,frames=None):
         return opinion('Quality Control',d['rationale'],score=d['score'],mode='model + deterministic checks')
     return opinion('Quality Control','Format, length, repeat and asset gates passed. Semantic model review was not run.',mode='offline preview',score=None)
 
-from ..story import quality_agent as run_story
+from ..story import quality_agent as run_story, script_quality_agent as review_script

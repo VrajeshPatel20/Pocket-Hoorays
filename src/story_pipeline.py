@@ -65,6 +65,7 @@ def build_reviewed_story(model,slot,ledger,performance,out,live,entry,record,che
             audit['plan']=plan
             stage='Quality Control preflight'
             story_preflight(plan,ledger)
+            report_opinion(quality.review_script(model,plan))
             stage='Video rendering'
             if model.live: reserve_voice_render(ledger,entry,slot,live,checkpoint)
             final,tech=render_story(plan,folder,slot+f':{number}',live=live,model_voice=model.live)
@@ -79,7 +80,7 @@ def build_reviewed_story(model,slot,ledger,performance,out,live,entry,record,che
             report_opinion(qc)
             audit['status']='approved'
             entry.update(entry_data(plan))
-            entry['art_source']='Original reusable animated puppet cast and stage'
+            entry['art_source']='Cinematic v2 original felt cast, animated props and shot changes'
             entry['technical']=tech
             entry['approved_attempt']=number
             target=out/'reel.mp4'

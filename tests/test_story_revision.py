@@ -31,7 +31,8 @@ class RevisionTests(unittest.TestCase):
             return path,{'scene_timing':[]}
         render.side_effect=fake_render
         frames.return_value=[Path('a'),Path('b')]
-        return build_reviewed_story(self.model,self.slot,self.ledger,{},out,False,self.entry,self.records.append,Mock())
+        with patch('src.story_pipeline.quality.review_script',return_value=opinion('Quality Control preflight','Strong independent script.')):
+            return build_reviewed_story(self.model,self.slot,self.ledger,{},out,False,self.entry,self.records.append,Mock())
 
     @patch('src.story_pipeline.quality.run_story')
     @patch('src.story_pipeline.storyboard_frames')
@@ -126,7 +127,7 @@ class RevisionTests(unittest.TestCase):
                 self.assertEqual(extract.call_count,9)
                 self.assertEqual(len(paths),2)
                 with Image.open(paths[0]) as im: self.assertEqual(im.size,(1320,814))
-                with Image.open(paths[1]) as im: self.assertEqual(im.size,(882,1467))
+                with Image.open(paths[1]) as im: self.assertEqual(im.size,(722,2010))
 
 
 if __name__=='__main__': unittest.main()

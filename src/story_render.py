@@ -4,6 +4,7 @@ Runs at standard CPU-only GitHub Actions scale; no metered video API.
 from .common import *
 from .story import (MIN_SCENE_SECONDS, MAX_SCENE_SECONDS, DIALOGUE_START, DIALOGUE_TAIL, SPEAKERS, StoryRevision)
 from .model import provider_error
+from .cinematic import props_at, camera_box, character_pose
 from .render import execute, probe, font
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 import numpy as np
@@ -20,47 +21,51 @@ def mix_at(a,when,sig,gain=1):
     if n>0:a[i:i+n]+=gain*sig[:n]
 
 def sound_music(plan,seed,timings):
+    """An original pocket-funk groove: swing drums, bass, mallets and prop foley."""
     duration=timings[-1]['end']
-    r=rng(seed+'music')
-    g=np.random.default_rng(int(r.random()*1e9)); a=np.zeros(round(duration*SR),dtype=np.float64)
-    bpm={'bright':124,'warm':112,'gentle':104}[plan['mood']]; beat=60/bpm
-    trans=r.choice([0,2,5]); chords=[(60,64,67),(57,60,64),(53,57,60),(55,59,62)]
-    for b in range(int(duration/beat)+1):
-        t=b*beat; root=chords[(b//4)%4][0]+trans
-        x=np.arange(int(.35*SR))/SR
-        kick=np.sin(2*np.pi*(44*x+2.5*(1-np.exp(-x*75))))*np.exp(-x*16)
-        mix_at(a,t,kick,.20 if b%2==0 else .12)
-        mix_at(a,t,np.sin(2*np.pi*note(root-12)*x)*np.exp(-x*8),.13)
-        for half in (0,.5):
-            h=np.arange(int(.085*SR))/SR
-            noise=np.diff(g.standard_normal(len(h)),prepend=0)
-            mix_at(a,t+beat*half,noise*np.exp(-h*45),.018)
+    r=rng(seed+'groove'); g=np.random.default_rng(int(r.random()*1e9))
+    track=np.zeros(round(duration*SR),dtype=float)
+    bpm={'bright':118,'warm':108,'gentle':101}[plan['mood']]; beat=60/bpm
+    trans=r.choice([0,2,3,5])
+    chords=[(60,64,67,71),(57,60,64,67),(53,57,60,64),(55,59,62,65)]
+    def tone(m,length,decay=7,kind='keys'):
+        x=np.arange(round(length*SR))/SR; f=note(m+trans)
+        if kind=='bass':
+            sig=np.sin(2*np.pi*f*x)+.38*np.sin(4*np.pi*f*x)+.10*np.sin(6*np.pi*f*x)
+        else:
+            sig=np.sin(2*np.pi*f*x)+.23*np.sin(4*np.pi*f*x)+.11*np.sin(6.01*np.pi*f*x)
+        return sig*np.minimum(1,x*120)*np.exp(-x*decay)
+    for b in range(math.ceil(duration/beat)+1):
+        t=b*beat; chord=chords[(b//4)%4]; root=chord[0]
+        x=np.arange(round(.30*SR))/SR
+        kick=np.sin(2*np.pi*(46*x+2.1*(1-np.exp(-x*75))))*np.exp(-x*17)
+        if b%4 in (0,2): mix_at(track,t,kick,.35)
+        if b%4==3: mix_at(track,t+beat*.57,kick,.16)
         if b%2:
-            q=np.arange(int(.16*SR))/SR
-            mix_at(a,t,g.standard_normal(len(q))*np.exp(-q*35),.055)
-        for j,n in enumerate(chords[(b//4)%4]):
-            q=np.arange(int(.30*SR))/SR
-            freq=note(n+12+trans)
-            pluck=(np.sin(2*np.pi*freq*q)+.27*np.sin(2*np.pi*freq*2*q))*np.minimum(1,q*95)*np.exp(-q*11)
-            mix_at(a,t+beat*.5+j*.013,pluck,.055)
-    melody=[72,76,79,76,74,72,71,69,72,74,76,79,77,76,74,72,76,79,81,79]
-    for i in range(int(duration/(beat*.5))+1):
-        n=melody[i%len(melody)]
-        q=np.arange(int(.40*SR))/SR; f=note(n+trans)
-        sig=(np.sin(2*np.pi*f*q)+.42*np.sin(2*np.pi*f*2.005*q))*np.minimum(1,q*60)*np.exp(-q*8)
-        mix_at(a,i*beat*.5+.12,sig,.072)
-    # Every action gets a synchronized light, original sound accent.
-    for i,beat in enumerate(plan['lines']):
-        t=timings[i]['start']+2.2
-        if beat['action']=='celebrate':
-            for j,n in enumerate((76,79,84)):
-                q=np.arange(int(.5*SR))/SR
-                mix_at(a,t+j*.09,np.sin(2*np.pi*note(n+trans)*q)*np.exp(-q*5)*np.minimum(1,q*100),.11)
-        elif beat['action'] in ('attempt','bounce','step','surprise'):
-            q=np.arange(int(.24*SR))/SR; f=180+900*q
-            mix_at(a,t,np.sin(2*np.pi*np.cumsum(f)/SR)*np.exp(-q*7),.09)
-    a*=np.minimum(1,np.arange(len(a))/SR/.08)*np.minimum(1,(len(a)-np.arange(len(a)))/SR/.28)
-    return a
+            x=np.arange(round(.15*SR))/SR
+            noise=g.standard_normal(len(x)); clap=(noise-np.roll(noise,1))*.42
+            clap*=np.exp(-x*24)*(1+.45*np.sin(x*2*math.pi*45))
+            mix_at(track,t,clap,.115)
+        for k,offset in enumerate((0,.56)):
+            x=np.arange(round(.085*SR))/SR; noise=g.standard_normal(len(x))
+            mix_at(track,t+offset*beat,(noise-np.roll(noise,1))*np.exp(-x*55),.026 if k else .018)
+        mix_at(track,t+(.04 if b%2 else 0),tone(root-24 if b%2==0 else chord[2]-24,.43,5,'bass'),.24)
+        if b%2==0: mix_at(track,t+beat*.56,tone(root-12,.20,10,'bass'),.105)
+        for j,n in enumerate(chord):
+            mix_at(track,t+beat*.55+j*.009,tone(n,.42,7),.038)
+        if b%4 in (0,2,3): mix_at(track,t+.03,tone(chord[(b//2)%len(chord)]+12,.30,8),.073)
+    # Foley accents coincide with graphic prop changes, NOT with generic hops.
+    for i,timing in enumerate(timings):
+        start=timing['start']; length=timing['end']-start
+        for off in ((.07,.24,.43) if i==0 else (.15,.38,.58) if i==1 else (.13,.27,.42)):
+            x=np.arange(round(.21*SR))/SR; fall=240+410*np.exp(-x*18)
+            effect=np.sin(2*np.pi*np.cumsum(fall)/SR)*np.exp(-x*15)
+            mix_at(track,start+off*length,effect,.09 if i<2 else .13)
+        if i==2:
+            for j,n in enumerate((72,76,79,83)):
+                mix_at(track,start+.18*length+j*.08,tone(n,.55,5),.12)
+    track*=np.minimum(1,np.arange(len(track))/SR/.04)*np.minimum(1,(len(track)-np.arange(len(track)))/SR/.25)
+    return track
 
 def pcm(path):
     with wave.open(str(path),'rb') as w:
@@ -141,7 +146,7 @@ def scene_timeline(signals):
     return timings
 
 
-def make_sound(plan,seed,out,model_voice):
+def make_sound(plan,seed,out,model_voice,include_signals=False):
     # Generate all three lines first; actual durations drive the whole timeline.
     signals=[voice_line(line,i,out,model_voice) for i,line in enumerate(plan['lines'])]
     timings=scene_timeline(signals)
@@ -149,12 +154,15 @@ def make_sound(plan,seed,out,model_voice):
     for signal,timing in zip(signals,timings):
         idx=round(timing['voice_start']*SR); n=len(signal)
         if idx+n>len(a): raise Veto('Dialogue would be clipped by the audio mix.')
-        a[idx:idx+n]*=.33
+        lo=max(0,idx-round(.09*SR)); hi=min(len(a),idx+n+round(.16*SR))
+        a[lo:idx]*=np.linspace(1,.26,idx-lo,endpoint=False)
+        a[idx:idx+n]*=.26
+        a[idx+n:hi]*=np.linspace(.26,1,hi-idx-n,endpoint=False)
         a[idx:idx+n]+=signal
     a=np.tanh(a*1.35)*.86
     track=out/'story-mix.wav'
     write_pcm(track,a)
-    return track,timings
+    return (track,timings,signals) if include_signals else (track,timings)
 
 def load_cast():
     cast={}
@@ -245,81 +253,103 @@ def caption_layer(beat):
         d.text((W/2,y),line,font=f,fill=(255,251,238,255),stroke_width=CAPTION_STROKE,stroke_fill=(23,29,20,255),anchor='mt')
     return im
 
-def character_state(c,beat,t,talking):
-    speak=c==beat['speaker']; action=beat['action']; phase=2*math.pi*t
-    motion=2*math.sin(phase/2)
-    xoff=0; jump=0; tilt=1.4*math.sin(phase/2)
-    pose='neutral'
-    if speak:
-        # Talking and expression poses change throughout spoken syllables.
-        pose='talk' if talking and int(t*7)%2==0 else 'neutral'
-        if action=='surprise': pose='worry' if not talking or int(t*5)%2 else 'talk';jump=max(0,math.sin(phase))*12
-        elif action in ('attempt','bounce','celebrate'):
-            jump=max(0,math.sin(phase*1.1))* (95 if action=='celebrate' else 54)
-            if not talking and action=='celebrate': pose='happy'
-            tilt=5*math.sin(phase)
-        elif action=='step': xoff=22*math.sin(phase*.5);jump=max(0,math.sin(phase*1.4))*15
-        elif action in ('wave','reassure'): tilt=4*math.sin(phase/2);xoff=13*math.sin(phase/2)
-    else:
-        if action=='surprise': pose='worry' if t>1.7 else 'neutral'
-        if action=='celebrate' and t>1.4: pose='happy';jump=max(0,math.sin(phase+.9))*56
-        if action=='bounce' and t>2.4: pose='happy';jump=max(0,math.sin(phase+.5))*35
-        motion=3*math.sin(phase*.4)
-    return pose,xoff,jump+motion,tilt
-
 def scene_at(t,timings):
     return next((i for i,scene in enumerate(timings) if t<scene['end']),len(timings)-1)
 
 
-def frame_at(plan,background,cast,captions,t,timings):
-    i=scene_at(t,timings); beat=plan['lines'][i]; local=t-timings[i]['start']
+def dialogue_chunks(line):
+    # Phrase captions keep the mobile layout readable; all words are preserved.
+    words=line.split()
+    if len(words)<=5: return [line]
+    cut=(len(words)+1)//2
+    return [' '.join(words[:cut]),' '.join(words[cut:])]
+
+def cinematic_caption(beat,chunk):
+    layer=Image.new('RGBA',(W,H)); d=ImageDraw.Draw(layer)
+    # Reserve the bottom UI area. A feathered gradient gives high contrast
+    # without the previous large dark rectangular panel.
+    for y in range(905,1190):
+        alpha=int(182*min(1,(y-905)/75)*min(1,(1190-y)/70))
+        d.line((0,y,W,y),fill=(22,22,22,alpha))
+    text=chunk
+    f,layout=caption_layout(text,d)
+    color=(255,247,228) if beat['speaker']=='berry' else (224,253,224)
+    for line,y in layout:
+        d.text((W/2,y-20),line,font=f,fill=color,stroke_width=3,stroke_fill=(25,24,28,255),anchor='mt')
+    d.text((W/2,1139),brand(),font=font(19),fill=(252,248,235,215),stroke_width=1,stroke_fill=(36,35,31,220),anchor='mm')
+    return layer
+
+def frame_at(plan,background,cast,captions,t,timings,signals=None,cache=None,seed='cinematic'):
+    i=scene_at(t,timings); timing=timings[i]; beat=plan['lines'][i]; local=t-timing['start']
+    duration=timing['end']-timing['start']; u=local/duration
     canvas=background.copy()
-    # mild shot framing differences via cast size and distance; actual puppet animation is the main motion.
-    for ci,c in enumerate(SPEAKERS):
-        speaking=c==beat['speaker'] and timings[i]['voice_start']<=t<=timings[i]['voice_end']
-        pose,dx,jump,tilt=character_state(c,beat,local,speaking)
-        center=199 if c=='berry' else 511
-        height=int((455 if c=='berry' else 420)*(1.01 if c==beat['speaker'] else .96))
-        obj=cast[c,pose]
-        target=(int(obj.width*height/obj.height),height)
-        sprite=obj.resize(target,Image.Resampling.LANCZOS).rotate(tilt,Image.Resampling.BICUBIC,expand=True)
-        baseline=922
-        x=int(center+dx-sprite.width/2);y=int(baseline-jump-sprite.height)
-        shadow=Image.new('RGBA',(W,H),(0,0,0,0)); dr=ImageDraw.Draw(shadow)
-        sw=int(94*max(.6,1-max(0,jump)/200))
-        dr.ellipse((int(center+dx-sw),baseline-17,int(center+dx+sw),baseline+17),fill=(25,33,18,100))
-        canvas.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(13)))
-        canvas.alpha_composite(sprite,(x,y))
-    if beat['action']=='celebrate' and local>1.6:
-        d=ImageDraw.Draw(canvas)
-        for k in range(9):
-            a=local*3+k*2*math.pi/9; rad=115+12*math.sin(local*3+k)
-            x=360+math.cos(a)*rad;y=610+math.sin(a)*rad
-            sz=int(3+3*(.5+.5*math.sin(local*8+k)))
-            d.line((x-sz,y,x+sz,y),fill=(255,233,138,230),width=2)
-            d.line((x,y-sz,x,y+sz),fill=(255,233,138,230),width=2)
-    # measure motion from the art area before applying captions.
-    motion=np.asarray(canvas.crop((40,390,680,945)).resize((120,100)).convert('RGB'),dtype=np.int16)
-    canvas.alpha_composite(captions[i])
-    return canvas.convert('RGB'),motion
+    lead=beat['speaker']
+    # Unfold the actual story prop, not an imaginary movement or talking pose.
+    prop=props_at(plan['concept'],i,u,local,lead,seed)
+    canvas.alpha_composite(prop)
+    cache={} if cache is None else cache
+    # Expressive pose and squash/stretch driven by actual speech amplitude.
+    for c in (SPEAKERS if i==2 else (lead,)):
+        speaking=c==lead and timing['voice_start']<=t<=timing['voice_end']
+        amplitude=0
+        if speaking and signals is not None:
+            j=max(0,round((t-timing['voice_start'])*SR)); window=signals[i][max(0,j-550):j+550]
+            if len(window): amplitude=float(np.max(np.abs(window)))
+        pose,tilt,jump,scale=character_pose(i,local,duration,speaking,c==lead,amplitude)
+        center=(185 if c=='berry' else 535) if i==2 else (306 if c=='berry' else 414)
+        if i==2: center+=int((1 if c=='berry' else -1)*18*min(1,u*2))
+        height=round(((479 if c=='berry' else 437) if i==2 else (534 if c=='berry' else 505))*scale/6)*6
+        tilt=round(tilt/2)*2
+        key=(c,pose,height,tilt)
+        if key not in cache:
+            obj=cast[c,pose]; target=(int(obj.width*height/obj.height),height)
+            cache[key]=obj.resize(target,Image.Resampling.LANCZOS).rotate(tilt,Image.Resampling.BICUBIC,expand=True)
+        sprite=cache[key]; baseline=925
+        shadow=Image.new('RGBA',(W,65)); d=ImageDraw.Draw(shadow)
+        sw=int(85*max(.64,1-max(0,jump)/150))
+        d.ellipse((center-sw,15,center+sw,45),fill=(29,26,23,115))
+        canvas.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(10)),(0,baseline-29))
+        canvas.alpha_composite(sprite,(int(center-sprite.width/2),int(baseline-jump-sprite.height)))
+    # Measure true world motion before camera or text changes.
+    metric=np.asarray(canvas.crop((28,230,692,945)).resize((120,100)).convert('RGB'),dtype=np.int16)
+    # A real insert shot isolates the changing prop during the hook and turn.
+    # Cut back to performance, then the shared wide payoff. Keep the camera
+    # deliberately fixed for the insert so object movement remains legible.
+    if (i==0 and local<.52) or (i==1 and .25<=u<=.63):
+        backdrop=background.filter(ImageFilter.GaussianBlur(8))
+        backdrop=Image.blend(backdrop,Image.new('RGBA',(W,H),(38,33,30,255)),.20)
+        # 1.25x object insert, with the actual animated prop and no characters.
+        prop=prop.resize((900,1600),Image.Resampling.BICUBIC)
+        backdrop.alpha_composite(prop,(-90,178))
+        canvas=backdrop
+    else:
+        canvas=canvas.crop(camera_box(i,local,duration,lead)).resize((W,H),Image.Resampling.BICUBIC)
+    layers=captions[i]
+    speech=max(.01,timing['voice_end']-timing['voice_start'])
+    # Caption phrase changes in proportion to word/character timing; full speech
+    # is preserved. This is scene-level timing, not phoneme-aligned subtitles.
+    spoken=max(0,min(.999,(t-timing['voice_start'])/speech))
+    index=min(len(layers)-1,int(spoken*len(layers)))
+    canvas.alpha_composite(layers[index])
+    return canvas.convert('RGB'),metric
 
 def render_story(plan,out,seed,live=False,model_voice=False):
     out.mkdir(parents=True,exist_ok=True)
     if live and (not model_voice or not is_enabled('VOICE_ENABLED')): raise Veto('Live talking stories require VOICE_ENABLED=true.')
     # Validate layout/assets before spending any voice provider quota.
-    captions=[caption_layer(b) for b in plan['lines']]
+    captions=[[cinematic_caption(b,c) for c in dialogue_chunks(b['text'])] for b in plan['lines']]
     cast=load_cast()
-    track,times=make_sound(plan,seed,out,model_voice)
+    track,times,signals=make_sound(plan,seed,out,model_voice,include_signals=True)
     duration=times[-1]['end']
     background=ImageOps.fit(Image.open(ROOT/f'assets/stages/{plan["scene"]}.jpg').convert('RGBA'),(W,H),Image.Resampling.LANCZOS)
     temporary=out/'story-visual.mp4'
     cmd=['ffmpeg','-v','error','-y','-f','rawvideo','-pix_fmt','rgb24','-s',f'{W}x{H}','-r',str(FPS),'-i','-','-vf','scale=1080:1920:flags=lanczos,fps=30,format=yuv420p','-c:v','libx264','-threads','2','-preset','veryfast','-crf','22','-maxrate','5M','-bufsize','10M','-movflags','+faststart',str(temporary)]
-    scores=[]; prev=None
+    scores=[]; prev=None; cache={}
     with tempfile.TemporaryFile() as errors:
         proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stderr=errors)
         try:
             for n in range(round(duration*FPS)):
-                frame,metric=frame_at(plan,background,cast,captions,n/FPS,times)
+                frame,metric=frame_at(plan,background,cast,captions,n/FPS,times,signals,cache,seed)
                 proc.stdin.write(frame.tobytes())
                 if n%6==0:
                     if prev is not None:scores.append(float(np.mean(np.abs(metric-prev))))
@@ -332,14 +362,15 @@ def render_story(plan,out,seed,live=False,model_voice=False):
             if proc.poll() is None: proc.kill();proc.wait()
     final=out/'reel.mp4'
     execute('ffmpeg','-v','error','-y','-i',temporary,'-i',track,'-map','0:v','-map','1:a','-c:v','copy','-af','loudnorm=I=-15:TP=-1.5:LRA=7','-ar','44100','-ac','2','-c:a','aac','-b:a','160k','-t',f'{duration:.6f}','-movflags','+faststart',final)
-    technical={**probe(final),'character_motion_score':round(float(np.mean(scores)),2),'scene_timing':times,'voiceover':True,'voice_type':'Groq Orpheus' if model_voice else 'local guide speech'}
+    technical={**probe(final),'character_motion_score':round(float(np.mean(scores)),2),'scene_timing':times,'voiceover':True,'voice_type':'Groq Orpheus' if model_voice else 'local guide speech','creative_version':'cinematic-v2','concept':plan['concept']}
     return final,technical
 
 def review_sample_times(timing):
-    # Actual encoded frames: initial hop peak, recovery on the ground and
-    # a later reaction or sparkle. All samples stay within the current beat.
+    # Actual encoded frames: early hook/prop, mid-beat turn and late payoff.
+    # All samples stay within the current beat.
     start=timing['start']; end=timing['end']
-    return (start+.23,start+.73,min(end-.20,max(start+2.23,timing['sample'])))
+    duration=end-start
+    return (start+.10,start+duration*.53,end-.18)
 
 
 def storyboard_frames(video,out,timings):
@@ -350,11 +381,11 @@ def storyboard_frames(video,out,timings):
     # Board 1: one full frame per scene, for composition and caption review.
     captions=Image.new('RGB',(3*panel_w+4*gutter,panel_h+top+gutter),ink)
     caption_draw=ImageDraw.Draw(captions)
-    # Board 2: two close-up panels per scene, for motion evidence (not a
-    # modified video). Crop only the empty top/bottom, not the characters.
-    crop_top,crop_bottom=155,600
-    crop_h=crop_bottom-crop_top; label_h=36
-    motion=Image.new('RGB',(2*panel_w+3*gutter,3*(crop_h+label_h+gutter)+gutter),ink)
+    # Board 2: two complete temporal samples per scene. The prop, character
+    # and caption must all remain visible in the actual encoded evidence.
+    # Keep the whole frame, including both caption phrases and upper props.
+    motion_w,motion_h=352,626; label_h=36
+    motion=Image.new('RGB',(2*motion_w+3*gutter,3*(motion_h+label_h+gutter)+gutter),ink)
     motion_draw=ImageDraw.Draw(motion)
     for i,scene in enumerate(timings):
         for j,t in enumerate(review_sample_times(scene)):
@@ -367,9 +398,9 @@ def storyboard_frames(video,out,timings):
                     captions.paste(img,(x,top))
                     caption_draw.text((x+8,20),f'Scene {i+1} | {t:.2f}s',anchor='lm',font=font(17),fill='white')
                 else:
-                    x=gutter+j*(panel_w+gutter)
-                    y=gutter+i*(crop_h+label_h+gutter)
-                    motion.paste(img.crop((0,crop_top,panel_w,crop_bottom)),(x,y+label_h))
+                    x=gutter+j*(motion_w+gutter)
+                    y=gutter+i*(motion_h+label_h+gutter)
+                    motion.paste(img.resize((motion_w,motion_h),Image.Resampling.LANCZOS),(x,y+label_h))
                     motion_draw.text((x+8,y+label_h/2),f'Scene {i+1} | {t:.2f}s',anchor='lm',font=font(17),fill='white')
     paths=[out/'story-qc-captions.jpg',out/'story-qc-motion.jpg']
     captions.save(paths[0],quality=88,optimize=True)

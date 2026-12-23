@@ -12,6 +12,18 @@ on:
           - preview
           - verify
           - publish
+      concept:
+        description: 'Optional visual setup for a manual preview'
+        type: choice
+        default: auto
+        options:
+          - auto
+          - tabs
+          - checklist
+          - battery
+          - storm
+          - trophy
+          - progress
 permissions:
   contents: write
 concurrency:
@@ -19,9 +31,9 @@ concurrency:
   cancel-in-progress: false
 jobs:
   reel:
-    if: github.event_name == 'workflow_dispatch' || vars.PUBLISH_ENABLED == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    if: github.event_name == 'workflow_dispatch' || (vars.PUBLISH_ENABLED == 'true' && vars.CREATIVE_APPROVED == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -30,10 +42,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
       - name: Install renderer
+        timeout-minutes: 10
         run: |
-          if ! command -v ffmpeg >/dev/null; then sudo apt-get update && sudo apt-get install -y ffmpeg; fi
-          python -m pip install -r requirements.txt
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            timeout 300s sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
+            timeout 180s sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | sed -n '1p'
+          python -m pip install --only-binary=:all: --retries 2 --timeout 20 -r requirements.txt
           git config user.name "reel-studio[bot]"
           git config user.email "reel-studio[bot]@users.noreply.github.com"
       - name: Run test gates
@@ -54,6 +74,8 @@ jobs:
           GROQ_CREATIVE_MODEL: ${{ vars.GROQ_CREATIVE_MODEL || 'openai/gpt-oss-20b' }}
           GROQ_REVIEW_MODEL: ${{ vars.GROQ_REVIEW_MODEL || 'openai/gpt-oss-120b' }}
           PUBLISH_ENABLED: ${{ vars.PUBLISH_ENABLED || 'false' }}
+          CREATIVE_APPROVED: ${{ vars.CREATIVE_APPROVED || 'false' }}
+          PREVIEW_CONCEPT: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'preview' && inputs.concept || 'auto' }}
           BRAND_NAME: ${{ vars.BRAND_NAME || 'Pocket Hoorays' }}
           VOICE_ENABLED: ${{ vars.VOICE_ENABLED || 'true' }}
           CONTENT_FORMAT: ${{ vars.CONTENT_FORMAT || 'story' }}
@@ -67,7 +89,9 @@ jobs:
           name: reel-preview
           path: |
             output/*/reel.mp4
+            output/*/attempt-*/reel.mp4
             output/*/attempt-*/rejected-preview.mp4
+            output/**/story-qc-*.jpg
             output/**/review.json
             output/**/caption.txt
           retention-days: 1

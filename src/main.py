@@ -22,8 +22,8 @@ def run(mode='preview',slot=None,offline=False,ledger_path=None,output_dir=None)
     if mode not in ('preview','publish'): raise Veto('Invalid operation.')
     live=mode=='publish'; slot=slot or slot_now()
     if not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:00Z',slot): raise Veto('Invalid slot.')
-    if live and (not is_enabled('PUBLISH_ENABLED') or os.getenv('GITHUB_ACTIONS')!='true' or offline or slot!=slot_now()):
-        raise Veto('Live requests require enabled GitHub Actions, current hour, and model review.')
+    if live and (not is_enabled('PUBLISH_ENABLED') or not is_enabled('CREATIVE_APPROVED') or os.getenv('GITHUB_ACTIONS')!='true' or offline or slot!=slot_now()):
+        raise Veto('Live requests require PUBLISH_ENABLED=true, CREATIVE_APPROVED=true, GitHub Actions, current hour, and model review.')
     ledger_path=ledger_path or ROOT/'state/ledger.json'; ledger=read_json(ledger_path)
     if ledger.get('schema')!=1 or not isinstance(ledger.get('entries'),dict): raise Veto('Invalid ledger schema.')
     entries=ledger['entries']
